@@ -129,44 +129,54 @@ fit_sarimax <- function(data,
   levels <- sort(unique(levels))
 
   fc_warnings <- character(0)
-
-  fc <- withCallingHandlers(
-    forecast(fit, h = h, xreg = xreg_future, level = levels,
-             bootstrap = bootstrap, npaths = npaths),
-    warning = function(w) {
-      fc_warnings <<- c(fc_warnings, conditionMessage(w))
-      invokeRestart("muffleWarning")
-    }
-  )
-
-  # Back-transform from log1p scale: expm1(x) = exp(x) - 1
-  bt <- expm1  # shorthand
+  bt          <- if (is.null(lambda)) expm1 else identity  # log1p back-transform, or none
 
   # ── 7. Access date ─────────────────────────────────────────────
   dates <- data$date[data[[target_id]] == 1]
 
-  # ── 8. Assemble output tibble ─────────────────────────────────────────────
-  if (is.null(lambda)) {
-    out <- tibble(
-      date = dates,
-      pred = bt(as.numeric(fc$mean))
+  if (bootstrap) {
+    # ── Bootstrap-simulated point forecast + intervals ──────────────────────
+    # The point forecast and the interval bounds are derived from the *same*
+    # set of simulated future paths (per-step median and empirical quantiles
+    # respectively), so they stay mutually consistent. This replaces relying
+    # on forecast()'s deterministic conditional-mean point forecast, which
+    # can drift to <= 0 on the log1p scale and collapse to a "degenerate"
+    # all-zero point forecast for sparse, intermittent series even though
+    # real outbreak risk remains -- captured only in the (separately
+    # bootstrap-derived) upper prediction-interval bound. See
+    # is_degenerate_forecast() in sarimax/src/fit.r and simulate_forecast()
+    # below.
+    sim <- withCallingHandlers(
+      simulate_forecast(fit, h = h, xreg = xreg_future, levels = levels,
+                        npaths = npaths, bt = bt),
+      warning = function(w) {
+        fc_warnings <<- c(fc_warnings, conditionMessage(w))
+        invokeRestart("muffleWarning")
+      }
     )
-  } else {
-    out <- tibble(
-      date = dates,
-      pred = as.numeric(fc$mean)
-    )
-  }
-  
+    fc_warnings <- c(fc_warnings, sim$warnings)
 
-  for (lv in levels) {
-    lv_char <- paste0(lv, "%")
-    if (is.null(lambda)) {
+    out <- tibble(date = dates, pred = sim$pred)
+    for (lv in levels) {
+      out[[paste0("lower_", lv)]] <- sim[[paste0("lower_", lv)]]
+      out[[paste0("upper_", lv)]] <- sim[[paste0("upper_", lv)]]
+    }
+  } else {
+    # ── Gaussian normal-theory point forecast + intervals (legacy path) ─────
+    fc <- withCallingHandlers(
+      forecast(fit, h = h, xreg = xreg_future, level = levels,
+               bootstrap = bootstrap, npaths = npaths),
+      warning = function(w) {
+        fc_warnings <<- c(fc_warnings, conditionMessage(w))
+        invokeRestart("muffleWarning")
+      }
+    )
+
+    out <- tibble(date = dates, pred = bt(as.numeric(fc$mean)))
+    for (lv in levels) {
+      lv_char <- paste0(lv, "%")
       out[[paste0("lower_", lv)]] <- bt(as.numeric(fc$lower[, lv_char]))
       out[[paste0("upper_", lv)]] <- bt(as.numeric(fc$upper[, lv_char]))
-    } else {
-      out[[paste0("lower_", lv)]] <- as.numeric(fc$lower[, lv_char])
-      out[[paste0("upper_", lv)]] <- as.numeric(fc$upper[, lv_char])
     }
   }
 
@@ -174,13 +184,76 @@ fit_sarimax <- function(data,
   out <- out |>
     mutate(across(c(pred, starts_with("lower_"), starts_with("upper_")),
                   \(x) pmax(x, 0)))
-  
+
   # ── 9. Attach warnings as attribute ───────────────────────────────────────
   all_warnings <- c(fit_warnings, fc_warnings)
 
   attr(out, "warnings") <- if (length(all_warnings) > 0) all_warnings else NULL
   attr(out, "fit")      <- fit
 
+  out
+}
+
+#' Generate a point forecast and prediction intervals from bootstrap-simulated paths
+#'
+#' Simulates `npaths` future trajectories directly from a fitted Arima model
+#' (`forecast::simulate.Arima(..., bootstrap = TRUE, future = TRUE)`),
+#' back-transforms every simulated path with `bt`, and derives both the point
+#' forecast (the per-horizon-step *median* across paths) and the prediction
+#' intervals (per-horizon-step empirical quantiles) from that same simulated
+#' distribution. This keeps the point forecast and the interval bounds
+#' mutually consistent -- unlike back-transforming `forecast()`'s
+#' deterministic conditional-mean forecast (computed on the untransformed
+#' scale) while sourcing intervals from a separate bootstrap routine, which
+#' is what produces a degenerate (all-zero) point forecast alongside a
+#' positive upper bound for sparse, intermittent series: the deterministic
+#' log1p-scale mean can drift to <= 0 and get clipped by `pmax(x, 0)`, while
+#' the bootstrap-simulated upper bound still reflects real (if unlikely)
+#' outbreak risk. Using the simulated median as the point forecast instead
+#' means a non-trivial share of non-zero simulated paths will pull the
+#' point estimate above zero too.
+#'
+#' @param fit     A fitted Arima object (as returned by `forecast::Arima()`).
+#' @param h       Forecast horizon (number of steps ahead).
+#' @param xreg    Future regressor matrix for the simulated horizon, or NULL
+#'                if the model has no regressors.
+#' @param levels  Numeric vector of prediction-interval coverage levels.
+#' @param npaths  Number of bootstrap simulation paths (default 1000).
+#' @param bt      Back-transform function applied to every simulated value
+#'                (e.g. `expm1`, or `identity` if no transform was used).
+#'
+#' @return A list with `pred` (numeric vector, length `h`), one
+#'         `lower_<level>`/`upper_<level>` pair per level in `levels`, and
+#'         `warnings` (character vector of any warnings raised while
+#'         simulating).
+simulate_forecast <- function(fit, h, xreg = NULL, levels = c(50, 80, 90, 95),
+                              npaths = 1000, bt = identity) {
+  levels       <- sort(unique(levels))
+  sim_warnings <- character(0)
+
+  # sim_mat: h rows (horizon steps) x npaths columns (one simulated path each)
+  sim_mat <- withCallingHandlers(
+    vapply(seq_len(npaths), function(i) {
+      as.numeric(simulate(fit, nsim = h, future = TRUE,
+                          bootstrap = TRUE, xreg = xreg))
+    }, FUN.VALUE = numeric(h)),
+    warning = function(w) {
+      sim_warnings <<- c(sim_warnings, conditionMessage(w))
+      invokeRestart("muffleWarning")
+    }
+  )
+
+  sim_bt <- bt(sim_mat)
+
+  out <- list(pred = apply(sim_bt, 1, median))
+  for (lv in levels) {
+    alpha <- 1 - lv / 100
+    out[[paste0("lower_", lv)]] <- apply(sim_bt, 1, quantile,
+                                         probs = alpha / 2, na.rm = TRUE, names = FALSE)
+    out[[paste0("upper_", lv)]] <- apply(sim_bt, 1, quantile,
+                                         probs = 1 - alpha / 2, na.rm = TRUE, names = FALSE)
+  }
+  out$warnings <- sim_warnings
   out
 }
 

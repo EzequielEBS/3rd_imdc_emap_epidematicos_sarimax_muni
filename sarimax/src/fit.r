@@ -280,34 +280,55 @@ fit_sarimax_epiweek <- function(data,
   # ── 7. Forecast & back-transform ────────────────────────────────────────────
   levels      <- sort(unique(levels))
   fc_warnings <- character(0)
+  bt          <- if (is.null(lambda)) expm1 else identity
 
-  fc <- withCallingHandlers(
-    forecast::forecast(
-      fit,
-      h         = n_fc,
-      xreg      = xreg_future,
-      level     = levels,
-      bootstrap = bootstrap,
-      npaths    = npaths
-    ),
-    warning = function(w) {
-      fc_warnings <<- c(fc_warnings, conditionMessage(w))
-      invokeRestart("muffleWarning")
+  if (bootstrap) {
+    # ── Bootstrap-simulated point forecast + intervals ──────────────────────
+    # Point forecast and interval bounds come from the same simulated future
+    # paths (median and quantiles respectively) so they stay mutually
+    # consistent -- avoids the degenerate-forecast failure mode where the
+    # deterministic log-scale mean back-transforms to 0 (clipped by pmax)
+    # while the upper bound, derived separately via bootstrap, stays
+    # positive. See is_degenerate_forecast() below and simulate_forecast()
+    # in sarimax/src/utils.r.
+    sim <- withCallingHandlers(
+      simulate_forecast(fit, h = n_fc, xreg = xreg_future, levels = levels,
+                        npaths = npaths, bt = bt),
+      warning = function(w) {
+        fc_warnings <<- c(fc_warnings, conditionMessage(w))
+        invokeRestart("muffleWarning")
+      }
+    )
+    fc_warnings <- c(fc_warnings, sim$warnings)
+
+    out <- tibble::tibble(date = forecast_dates, pred = sim$pred)
+    for (lv in levels) {
+      out[[paste0("lower_", lv)]] <- sim[[paste0("lower_", lv)]]
+      out[[paste0("upper_", lv)]] <- sim[[paste0("upper_", lv)]]
     }
-  )
+  } else {
+    # ── Gaussian normal-theory point forecast + intervals (legacy path) ────
+    fc <- withCallingHandlers(
+      forecast::forecast(
+        fit,
+        h         = n_fc,
+        xreg      = xreg_future,
+        level     = levels,
+        bootstrap = bootstrap,
+        npaths    = npaths
+      ),
+      warning = function(w) {
+        fc_warnings <<- c(fc_warnings, conditionMessage(w))
+        invokeRestart("muffleWarning")
+      }
+    )
 
-  bt <- if (is.null(lambda)) expm1 else identity
-
-  # ── 8. Assemble output tibble ───────────────────────────────────────────────
-  out <- tibble::tibble(
-    date    = forecast_dates,
-    pred    = bt(as.numeric(fc$mean))
-  )
-
-  for (lv in levels) {
-    lv_char <- paste0(lv, "%")
-    out[[paste0("lower_", lv)]] <- bt(as.numeric(fc$lower[, lv_char]))
-    out[[paste0("upper_", lv)]] <- bt(as.numeric(fc$upper[, lv_char]))
+    out <- tibble::tibble(date = forecast_dates, pred = bt(as.numeric(fc$mean)))
+    for (lv in levels) {
+      lv_char <- paste0(lv, "%")
+      out[[paste0("lower_", lv)]] <- bt(as.numeric(fc$lower[, lv_char]))
+      out[[paste0("upper_", lv)]] <- bt(as.numeric(fc$upper[, lv_char]))
+    }
   }
 
   out <- out |>
