@@ -1,6 +1,6 @@
-# 3rd Infodengue-Mosqlimate Dengue Challenge (IMDC) 2026 — State-level SARIMAX
+# 3rd Infodengue-Mosqlimate Dengue Challenge (IMDC) 2026 — Municipality-level SARIMAX
 
-Submission repository for the **2026 3rd Infodengue-Mosqlimate Dengue Challenge**: state-level (UF) weekly probable-case forecasts for **dengue** and **chikungunya** in Brazil, produced with SARIMAX models fit per state.
+Submission repository for the **2026 3rd Infodengue-Mosqlimate Dengue Challenge**: municipality (city) -level weekly probable-case forecasts for **dengue** and **chikungunya** in Brazil, produced with SARIMAX models fit independently for a fixed set of focal cities (`cities_dengue`: 15 IBGE geocodes; `cities_chikungunya`: 10 IBGE geocodes — defined in `sarimax/src/model_sel.r`, `sarimax/src/fit.r`, and `sarimax/src/sub_pred.r`). This is the city-level companion to the state-level (`..._sarimax_state`) submission repository.
 
 ## 1. Team and Contributors
 
@@ -30,9 +30,9 @@ Submission repository for the **2026 3rd Infodengue-Mosqlimate Dengue Challenge*
 │   ├── merge_dengue.r               # 2a. joins raw dengue cases with climate/env/ocean/population covariates
 │   ├── merge_chikungunya.r          # 2b. same as above, for chikungunya
 │   ├── handle_na.r                  # 3. interpolates missing ENSO/IOD/PDO values
-│   ├── agg_data_uf.r                # 4. aggregates city-level data to state (UF) level + lag/rolling features
-│   ├── sel_cities.r                 # optional: extracts a few focal cities for diagnostics
-│   ├── summarise_sel_cities.r       # placeholder, currently empty / unused
+│   ├── agg_data_uf.r                # 4. legacy/optional: aggregates city-level data to state (UF) level + lag/rolling features (kept for the state-level run_model_selection() path; not read by the city-level pipeline this repo actually runs)
+│   ├── sel_cities.r                 # 5. extracts the focal cities (cities_dengue / cities_chikungunya) from the merged tables — the actual city-level data path
+│   ├── summarise_sel_cities.r       # 6. engineers per-city lag/rolling-mean covariates on the sel_cities extracts — produces the modeling-ready *_agg.csv.gz files
 │   └── README.md                    # details on each script above
 │
 ├── raw_data/                   # original input datasets (Git LFS)
@@ -49,21 +49,23 @@ Submission repository for the **2026 3rd Infodengue-Mosqlimate Dengue Challenge*
 │   ├── climate/climate.csv.gz
 │   ├── dengue/
 │   │   ├── dengue_merged.csv.gz             # city-level, all covariates merged
-│   │   ├── dengue_<UF>_agg.csv.gz           # one file per state — read directly by the SARIMAX scripts
-│   │   └── sel_cities/                      # focal-city extracts (diagnostics only)
+│   │   ├── dengue_<UF>_agg.csv.gz           # legacy state-level aggregate (from agg_data_uf.r); not used by this repo's city-level run
+│   │   └── sel_cities/                      # the city-level modeling path
+│   │       ├── dengue_<geocode>.csv.gz           # raw per-city extract (sel_cities.r)
+│   │       └── dengue_<geocode>_agg.csv.gz       # per-city file with lag/rolling features (summarise_sel_cities.r) — read by model_sel.r, fit.r, sub_pred.r
 │   └── chikungunya/                         # same structure as dengue/
 │
 └── sarimax/                     # modeling code and results
     ├── README.md                            # modeling workflow and how-to-run instructions
     ├── src/
     │   ├── utils.r                          # shared helpers: fitting, covariate selection, metrics, PCA
-    │   ├── model_sel.r                      # cross-validated covariate + SARIMAX-order selection (training)
-    │   ├── fit.r                            # refits the best model per state and generates forecasts
-    │   └── sub_pred.r                       # uploads forecasts to the Mosqlimate platform
+    │   ├── model_sel.r                      # cross-validated covariate + SARIMAX-order selection (training), looped over cities_dengue / cities_chikungunya
+    │   ├── fit.r                            # refits the best model per city, retries on warnings/errors, and generates forecasts
+    │   └── sub_pred.r                       # uploads forecasts to the Mosqlimate platform (adm_level = 2, municipality)
     └── results/
-        ├── concluded_states_dengue.csv, concluded_states_chikungunya.csv  # resumability checkpoints
-        ├── metrics/                          # per-state/disease CV metrics, incl. best_wis_*_all_states.csv
-        └── preds/                            # final forecast CSVs, one per state x target window
+        ├── concluded_cities_dengue.csv, concluded_cities_chikungunya.csv  # resumability checkpoints for model_sel.r
+        ├── metrics/                          # per-city/disease CV metrics, incl. best_wis_<disease>_all_cities.csv, warnings_<disease>.csv, resolved_formulas_<disease>.csv
+        └── preds/                            # final forecast CSVs, one per city x target window
 ```
 
 ## 3. Libraries and Dependencies
@@ -113,13 +115,15 @@ Implemented in `data_prep/` (see `data_prep/README.md` for full detail), in orde
 1. `prep_climate.r` — fills missing climate series for island municipalities.
 2. `merge_dengue.r` / `merge_chikungunya.r` — left-joins case data with climate, environmental, ocean-climate, and population covariates.
 3. `handle_na.r` — linearly interpolates the remaining gaps in ENSO/IOD/PDO.
-4. `agg_data_uf.r` — sums cases and averages weather covariates from city to state (UF) level, and engineers 4/8/12/16-week lagged and 3/6/9/12-month rolling-mean versions of every weather covariate. Writes the final `processed_data/<disease>/<disease>_<UF>_agg.csv.gz` files used for modeling. Espírito Santo (ES) is excluded.
+4. `agg_data_uf.r` — legacy/optional step that sums cases and averages weather covariates from city to state (UF) level, writing `processed_data/<disease>/<disease>_<UF>_agg.csv.gz`. This output is only consumed if `run_model_selection()` is called with its `state` argument (the state-level path); it is **not** read by this repository's actual (city-level) run.
+5. `sel_cities.r` — extracts the fixed set of focal cities (`cities_dengue`, `cities_chikungunya`) from the merged tables into one file per city: `processed_data/<disease>/sel_cities/<disease>_<geocode>.csv.gz`.
+6. `summarise_sel_cities.r` — engineers, per city, the same 4/8/12/16-week lagged and 3/6/9/12-month rolling-mean versions of every weather covariate used at state level, plus renames `casos`→`cases`/`population`→`pop`. Writes `processed_data/<disease>/sel_cities/<disease>_<geocode>_agg.csv.gz` — **this is the actual modeling-ready input read by `model_sel.r`, `fit.r`, and `sub_pred.r`.**
 
 Inside model fitting itself, covariates are additionally standardized (z-scored) using the **training split's mean/SD only**, to avoid leaking information from the forecast window into the scaling — see `fit_sarimax()` in `sarimax/src/utils.r` (around the "Build & standardize regressor matrices" step) and `fit_sarimax_epiweek()` in `sarimax/src/fit.r`.
 
 ### Variable selection
 
-Variable selection is fully automated per state/disease inside `run_model_selection()` (`sarimax/src/model_sel.r`), using only training-split rows at every filtering step to avoid leakage:
+Variable selection is fully automated per city/disease inside `run_model_selection()` (`sarimax/src/model_sel.r`), using only training-split rows at every filtering step to avoid leakage:
 
 1. **`get_candidates()`** (`sarimax/src/utils.r`) enumerates the contemporaneous, lagged, and rolling-mean versions of the 8 base covariates (`temp_med_mean`, `precip_med_mean`, `rel_humid_med_mean`, `thermal_range_mean`, `rainy_days_mean`, `enso`, `iod`, `pdo`).
 2. **`filter_low_variance()`** drops near-constant covariates (SD below a threshold).
@@ -130,35 +134,40 @@ Variable selection is fully automated per state/disease inside `run_model_select
 
 ## 5. Model Training
 
-Each state and disease is modeled independently with `forecast::Arima()` (R package `forecast`), called through `fit_sarimax()` / `run_grid_search()` in `sarimax/src/utils.r` and orchestrated by `run_model_selection()` in `sarimax/src/model_sel.r`. The response is `log1p(cases)` (back-transformed with `expm1()` at forecast time and clipped at zero); the regressors are the PCA components / de-correlated covariate subset selected as described in Section 4, standardized using **training-split mean/SD only**.
+Each city and disease is modeled independently with `forecast::Arima()` (R package `forecast`), called through `fit_sarimax()` / `run_grid_search()` in `sarimax/src/utils.r` and orchestrated by `run_model_selection()` in `sarimax/src/model_sel.r`. The response is `log1p(cases)` (back-transformed with `expm1()` at forecast time and clipped at zero); the regressors are the PCA components / de-correlated covariate subset selected as described in Section 4, standardized using **training-split mean/SD only**.
 
-**Hyperparameter search.** For every state and disease, and for every candidate covariate formula produced by the variable-selection step, `run_grid_search()` cross-validates a grid of SARIMAX `(p,d,q)(P,D,Q)` orders bounded by `max_order` (default `p <= 2, d <= 1, q <= 2, P <= 1, D = 0, Q <= 1`, seasonal period 52 weeks), fit with `method = "CSS-ML"` and `optim.method = "BFGS"`. Each (formula, order) combination is fit on each of the four `train_i` windows and scored against the matching `target_i` window (see Section 6) using `compute_metrics()` -- Weighted Interval Score (WIS), MAE, RMSE, MAPE, and empirical interval coverage at the 50/80/90/95% levels. `run_model_selection()` ranks every combination by mean cross-validated score (WIS by default, configurable via its `metric` argument) and keeps, per state and disease, the single formula/order pair with the lowest mean score. The full ranking is written to `sarimax/results/metrics/metrics_all_formulas_<disease>_<state>.csv`; the winners (one row per state) are written to `sarimax/results/metrics/best_wis_<disease>_all_states.csv` and are what `sarimax/src/fit.r` reads to know which formula/order to refit.
+**Hyperparameter search.** For every city and disease, and for every candidate covariate formula produced by the variable-selection step, `run_grid_search()` cross-validates a grid of SARIMAX `(p,d,q)(P,D,Q)` orders bounded by `max_order` (default `p <= 2, d <= 1, q <= 2, P <= 1, D = 0, Q <= 1`, seasonal period 52 weeks), fit with `method = "CSS-ML"` and `optim.method = "BFGS"`. Each (formula, order) combination is fit on each of the four `train_i` windows and scored against the matching `target_i` window (see Section 6) using `compute_metrics()` -- Weighted Interval Score (WIS), MAE, RMSE, MAPE, and empirical interval coverage at the 50/80/90/95% levels. `run_model_selection()` ranks every combination by mean cross-validated score (WIS by default, configurable via its `metric` argument) and keeps, per city and disease, the single formula/order pair with the lowest mean score. The full ranking is written to `sarimax/results/metrics/metrics_all_formulas_<disease>_<geocode>.csv`; the winners (one row per city) are written to `sarimax/results/metrics/best_wis_<disease>_all_cities.csv` and are what `sarimax/src/fit.r` reads to know which formula/order to refit.
 
-**Where the code lives and how to run it.** From the repository root, after the data-prep pipeline (Section 4) has produced `processed_data/<disease>/<disease>_<UF>_agg.csv.gz` for every state:
+`run_model_selection()` also accepts an optional `state`/`concluded_states` argument pair for a state-level run against `agg_data_uf.r`'s output, but neither `model_sel.r` nor `fit.r`'s own top-level loops exercise that path in this repository — both are wired to loop over the `cities_dengue` / `cities_chikungunya` geocode lists only.
+
+**Where the code lives and how to run it.** From the repository root, after the data-prep pipeline (Section 4) has produced `processed_data/<disease>/sel_cities/<disease>_<geocode>_agg.csv.gz` for every focal city:
 
 ```r
-# 1. Training / model selection for every state (and a few focal cities), both
-#    diseases. Long-running (grid search x 26 states x 2 diseases). Safe to
-#    interrupt and re-run: finished states are skipped via
-#    results/concluded_states_*.csv.
+# 1. Training / model selection for every focal city, both diseases. Safe to
+#    interrupt and re-run: finished cities are skipped via
+#    results/concluded_cities_*.csv.
 source("sarimax/src/model_sel.r")
 
-# 2. Refit the winning formula/order per state on all 4 train/target windows
-#    and write one forecast CSV per state x window to results/preds/.
+# 2. Refit the winning formula/order per city on all 4 train/target windows,
+#    retrying with the next-best formula on any city/window that produced a
+#    warning or a hard Arima() error, and write one forecast CSV per
+#    city x window to results/preds/. Warnings and caught errors from both
+#    passes are logged to results/metrics/warnings_<disease>.csv.
 source("sarimax/src/fit.r")
 
-# 3. Submit the forecasts to the Mosqlimate Predictions Registry.
+# 3. Submit the forecasts to the Mosqlimate Predictions Registry
+#    (adm_level = 2, i.e. municipality).
 source("sarimax/src/sub_pred.r")
 ```
 
-See `sarimax/README.md` for a file-by-file breakdown and for instructions on calling `run_model_selection()` directly on a single state instead of running the full loop.
+See `sarimax/README.md` for a file-by-file breakdown and for instructions on calling `run_model_selection()` directly on a single city instead of running the full loop.
 
 ## 6. Data Usage Restriction
 
-The IMDC rules require that the submission forecast -- covering EW41 of the current year through EW40 of the next year -- be produced using only data available up to EW25 of the current year. This repository encodes that rule directly in the data rather than leaving it to be remembered at modeling time: every `processed_data/<disease>/<disease>_<UF>_agg.csv.gz` file carries four pairs of boolean columns, `train_1..train_4` and `target_1..target_4` (supplied upstream by the Mosqlimate/Infodengue data feed and carried through unchanged by `data_prep/agg_data_uf.r`):
+The IMDC rules require that the submission forecast -- covering EW41 of the current year through EW40 of the next year -- be produced using only data available up to EW25 of the current year. This repository encodes that rule directly in the data rather than leaving it to be remembered at modeling time: every `processed_data/<disease>/sel_cities/<disease>_<geocode>_agg.csv.gz` file carries four pairs of boolean columns, `train_1..train_4` and `target_1..target_4` (supplied upstream by the Mosqlimate/Infodengue data feed and carried through unchanged by `data_prep/sel_cities.r`/`summarise_sel_cities.r`):
 
 - **`train_1`-`train_3` / `target_1`-`target_3`** are three retrospective backtest windows. They exist purely to cross-validate the modeling pipeline against past seasons (this is what Section 5's grid search scores models on) and carry no submission-window restriction of their own -- the "future" data in these splits is already historical.
-- **`train_4` / `target_4`** is the actual submission window, and the one the EW25->EW41/EW40 rule applies to. Empirically (verified directly against `processed_data/dengue/dengue_SP_agg.csv.gz`), `train_4` is `TRUE` for every epiweek up to and including EW25 of the current season, and `target_4` is `TRUE` for EW41 of the current year through EW40 of the next year -- exactly the window the challenge requires forecasts for, mapped from exactly the cutoff the challenge allows.
+- **`train_4` / `target_4`** is the actual submission window, and the one the EW25->EW41/EW40 rule applies to. Empirically (verified directly against `processed_data/dengue/sel_cities/dengue_3549805_agg.csv.gz`, São Paulo city), `train_4` is `TRUE` for every epiweek up to and including EW25 of the current season, and `target_4` is `TRUE` for EW41 of the current year through EW40 of the next year -- exactly the window the challenge requires forecasts for, mapped from exactly the cutoff the challenge allows.
 
 `fit_sarimax_epiweek()` (`sarimax/src/fit.r`) is the function used specifically for the `train_4`/`target_4` window (see the `if (train_id == "train_4")` branches in the dengue and chikungunya prediction loops near the bottom of `fit.r`, where it is called with `train_start`/`train_end` bounding the data through EW25 and `forecast_start = 202541`, `forecast_end = 202640` for the current run). Two mechanisms keep this leak-free:
 
@@ -167,13 +176,13 @@ The IMDC rules require that the submission forecast -- covering EW41 of the curr
 
 ## 7. Predictive Uncertainty
 
-Prediction intervals come from `forecast::forecast()`'s bootstrap-simulation path (`bootstrap = TRUE`, `npaths = 1000`, set in both `fit_sarimax()` in `sarimax/src/utils.r` and `fit_sarimax_epiweek()` in `sarimax/src/fit.r`) rather than the default Gaussian/normal-theory intervals: 1,000 forecast paths are simulated from the fitted SARIMAX model and empirical quantiles of those paths are taken as the interval bounds. This is more robust to the non-normality introduced by the `log1p`/`expm1` response transform than a Gaussian approximation would be. Intervals are produced at four nominal coverage levels -- 50%, 80%, 90%, and 95% (the `levels` argument, default `c(50, 80, 90, 95)`) -- and reported as `lower_<level>`/`upper_<level>` columns alongside the point forecast `pred` in every `sarimax/results/preds/pred_<disease>_<UF>_target_<n>.csv` file; all bounds are clipped at zero after back-transforming with `expm1()`.
+Prediction intervals come from `forecast::forecast()`'s bootstrap-simulation path (`bootstrap = TRUE`, `npaths = 1000`, set in both `fit_sarimax()` in `sarimax/src/utils.r` and `fit_sarimax_epiweek()` in `sarimax/src/fit.r`) rather than the default Gaussian/normal-theory intervals: 1,000 forecast paths are simulated from the fitted SARIMAX model and empirical quantiles of those paths are taken as the interval bounds. This is more robust to the non-normality introduced by the `log1p`/`expm1` response transform than a Gaussian approximation would be. Intervals are produced at four nominal coverage levels -- 50%, 80%, 90%, and 95% (the `levels` argument, default `c(50, 80, 90, 95)`) -- and reported as `lower_<level>`/`upper_<level>` columns alongside the point forecast `pred` in every `sarimax/results/preds/pred_<disease>_<geocode>_target_<n>.csv` file; all bounds are clipped at zero after back-transforming with `expm1()`.
 
-Interval calibration is checked, not just assumed: `compute_metrics()` (`sarimax/src/utils.r`) computes empirical coverage at each of the four levels (the fraction of held-out `target_i` observations that actually fall inside the predicted interval) every time a candidate model is cross-validated. Critically, model selection (Section 5) ranks candidates by mean Weighted Interval Score rather than by point-forecast error alone -- WIS is a proper score that rewards sharp *and* well-calibrated intervals simultaneously (see Reference 1 below), so the chosen model per state/disease is selected for probabilistic quality, not just point accuracy.
+Interval calibration is checked, not just assumed: `compute_metrics()` (`sarimax/src/utils.r`) computes empirical coverage at each of the four levels (the fraction of held-out `target_i` observations that actually fall inside the predicted interval) every time a candidate model is cross-validated. Critically, model selection (Section 5) ranks candidates by mean Weighted Interval Score rather than by point-forecast error alone -- WIS is a proper score that rewards sharp *and* well-calibrated intervals simultaneously (see Reference 1 below), so the chosen model per city/disease is selected for probabilistic quality, not just point accuracy.
 
 ## 8. References
 
-This submission does not implement one specific previously published forecasting method; it is a per-state/disease SARIMAX pipeline built on the `forecast` R package, with cross-validated covariate selection and Weighted-Interval-Score-based model ranking. The following works underpin the modeling methodology and the data/evaluation/submission infrastructure this repository builds on:
+This submission does not implement one specific previously published forecasting method; it is a per-city/disease SARIMAX pipeline built on the `forecast` R package, with cross-validated covariate selection and Weighted-Interval-Score-based model ranking. The following works underpin the modeling methodology and the data/evaluation/submission infrastructure this repository builds on:
 
 1. Hyndman, R. J., & Khandakar, Y. (2008). Automatic time series forecasting: the forecast package for R. *Journal of Statistical Software*, 27(3), 1-22. https://doi.org/10.18637/jss.v027.i03 -- the `forecast` package providing `Arima()`/`forecast()`, the SARIMAX fitting and bootstrap-interval engine used throughout `sarimax/src/`.
 2. Bracher, J., Ray, E. L., Gneiting, T., & Reich, N. G. (2021). Evaluating epidemic forecasts in an interval format. *PLOS Computational Biology*, 17(2), e1008618. https://doi.org/10.1371/journal.pcbi.1008618 -- defines the Weighted Interval Score that `compute_metrics()` and `run_model_selection()` use to rank candidate models and assess interval calibration (Sections 5 and 7).
