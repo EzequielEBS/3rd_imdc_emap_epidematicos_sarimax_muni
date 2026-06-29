@@ -641,6 +641,7 @@ best_wis_df_chikungunya_cities <- read_csv("sarimax/results/metrics/best_wis_chi
 city_warnings_chikungunya <- list()
 
 preds_chikungunya_cities <- lapply(best_wis_df_chikungunya_cities$city, function(ct) {
+  if (ct != 4219507) return(NULL)
   file_name <- paste0("processed_data/chikungunya/sel_cities/chikungunya_", ct, "_agg.csv.gz")
   d <- read_csv(file_name, show_col_types = FALSE)
   train_rows <- d$train_1 == 1
@@ -888,3 +889,108 @@ warnings_chikungunya_df <- bind_rows(
   to_warnings_df(city_warnings_chikungunya, "retry")
 )
 write_csv(warnings_chikungunya_df, "sarimax/results/metrics/warnings_chikungunya.csv")
+
+
+# Solve degenerate forecasts 
+city <- 4219507
+id <- 3
+preds_chikungunya_cities <- lapply(best_wis_df_chikungunya_cities$city, function(ct) {
+  if (ct != city) return(NULL)
+  file_name <- paste0("processed_data/chikungunya/sel_cities/chikungunya_", ct, "_agg.csv.gz")
+  d <- read_csv(file_name, show_col_types = FALSE)
+  train_rows <- d$train_1 == 1
+
+  candidates <- get_candidates(d)
+  candidates <- filter_low_variance(d, candidates, threshold = 0.01)
+  candidates <- filter_by_correlation(
+    d[train_rows, ],
+    candidates,
+    min_cor = 0.1
+  )
+
+  if (length(candidates) == 0) {
+    candidates <- get_candidates(dengue_state)
+    candidates <- filter_low_variance(
+      d[
+        d[[train_ids[1]]] == 1, 
+      ],
+      candidates, 
+      threshold = threshold_low_variance
+    )
+  }
+
+  pca_result <- pca_all(
+    data = d,
+    candidates = candidates[!grepl("enso|iod|pdo", candidates)],
+    var_threshold = 0.9
+  )
+  d <- pca_result$data
+
+  metrics_file <- paste0("sarimax/results/metrics/metrics_all_formulas_chikungunya_", ct, ".csv")
+  metrics_df   <- read_csv(metrics_file, show_col_types = FALSE)
+  best_order <- metrics_df$order[id]
+  ord <- parse_order(best_order)
+  best_formula <- metrics_df$formula_id[id]
+  train_ids  <- paste0("train_", 1:4)
+  target_ids <- paste0("target_", 1:4)
+  pred_target <- lapply(seq_along(train_ids), function(i) {
+    train_id <- train_ids[i]
+    target_id <- target_ids[i]
+    # ── Catch hard Arima() errors (e.g. "non-finite finite-difference value")
+    #    so a single bad fit doesn't crash the whole run; treat it like a
+    #    warning that needs a retry with a different formula/order.
+    fit <- tryCatch({
+      if (train_id == "train_4") {
+        fit_sarimax_epiweek(
+          data = d,
+          formula = best_formula,
+          train_start = 201001,
+          train_end = 202525,
+          forecast_start = 202541,
+          forecast_end = 202640,
+          order = c(ord$order[1], ord$order[2], ord$order[3]),
+          seasonal = list(order = c(ord$seasonal_order[1], ord$seasonal_order[2], ord$seasonal_order[3]), period = 52),
+          optim.method = "BFGS"
+        )
+      } else {
+        fit_sarimax(
+          data = d,
+          formula = best_formula,
+          order = c(ord$order[1], ord$order[2], ord$order[3]),
+          seasonal = list(order = c(ord$seasonal_order[1], ord$seasonal_order[2], ord$seasonal_order[3]), period = 52),
+          train_id = train_id
+        )
+      }
+    }, error = function(e) {
+      err_msg <- paste0("Arima() failed: ", conditionMessage(e))
+      city_warnings_chikungunya[[as.character(ct)]] <<- c(city_warnings_chikungunya[[as.character(ct)]],
+        setNames(err_msg, target_id))
+      message(sprintf("[%s | %s] ERROR: %s", ct, target_id, err_msg))
+      NULL
+    })
+    if (is.null(fit)) return(NULL)
+
+    # ── Report warnings with city/target context ───────────────────────────
+    w <- attr(fit, "warnings")
+    if (!is.null(w)) {
+      city_warnings_chikungunya[[as.character(ct)]] <<- c(city_warnings_chikungunya[[as.character(ct)]],
+        setNames(w, rep(target_id, length(w))))
+      message(sprintf("[%s | %s] %d warning(s):\n%s",
+                      ct, target_id, length(w),
+                      paste0("  - ", w, collapse = "\n")))
+    }
+
+    # ── Flag degenerate (all-zero) point forecasts so this city is retried
+    #    with the next-best formula/order, same as a real Arima() warning ──
+    if (is_degenerate_forecast(fit)) {
+      city_warnings_chikungunya[[as.character(ct)]] <<- c(city_warnings_chikungunya[[as.character(ct)]],
+        setNames("Degenerate forecast: all point predictions are zero", target_id))
+      message(sprintf("[%s | %s] Degenerate forecast: all point predictions are zero", ct, target_id))
+    }
+    write_csv(fit, file.path("sarimax/results/preds/", paste0("pred_chikungunya_", ct, "_", target_id, ".csv")))
+    fit
+  })
+  names(pred_target) <- target_ids
+  bind_rows(pred_target, .id = "target_id") |>
+    mutate(city = ct)
+})
