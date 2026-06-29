@@ -345,6 +345,27 @@ to_warnings_df <- function(warn_list, phase) {
   }))
 }
 
+#' Detect a degenerate (all-zero) point forecast
+#'
+#' A SARIMAX fit on a sparse, intermittent case series (common for
+#' lower-incidence cities/diseases) can converge cleanly — no Arima()
+#' warnings, no NaN standard errors — and still produce a central point
+#' forecast (`pred`) that is exactly zero for the entire horizon, because the
+#' log1p(cases)-scale forecast drifts to <= 0 and gets clipped by
+#' `pmax(x, 0)` inside `fit_sarimax()`/`fit_sarimax_epiweek()`. That failure
+#' mode is silent under the warning/error-based retry logic above, so it
+#' gets its own explicit check, treated the same way as an actionable
+#' warning: it triggers a retry with the next-best formula/order.
+#'
+#' @param fit  The forecast tibble returned by `fit_sarimax()`/
+#'             `fit_sarimax_epiweek()` (or NULL, if the fit failed outright).
+#'
+#' @return Logical: TRUE if `fit` is non-NULL and every value in its `pred`
+#'         column is exactly 0.
+is_degenerate_forecast <- function(fit) {
+  !is.null(fit) && all(fit$pred == 0)
+}
+
 best_wis_df_dengue_cities <- read_csv("sarimax/results/metrics/best_wis_dengue_all_cities.csv", show_col_types = FALSE)
 city_warnings_dengue <- list()
 
@@ -428,6 +449,14 @@ preds_dengue_cities <- lapply(best_wis_df_dengue_cities$city, function(ct) {
       message(sprintf("[%s | %s] %d warning(s):\n%s",
                       ct, target_id, length(w),
                       paste0("  - ", w, collapse = "\n")))
+    }
+
+    # ── Flag degenerate (all-zero) point forecasts so this city is retried
+    #    with the next-best formula/order, same as a real Arima() warning ──
+    if (is_degenerate_forecast(fit)) {
+      city_warnings_dengue[[as.character(ct)]] <<- c(city_warnings_dengue[[as.character(ct)]],
+        setNames("Degenerate forecast: all point predictions are zero", target_id))
+      message(sprintf("[%s | %s] Degenerate forecast: all point predictions are zero", ct, target_id))
     }
     write_csv(fit, file.path("sarimax/results/preds/", paste0("pred_dengue_", ct, "_", target_id, ".csv")))
     fit
@@ -527,13 +556,22 @@ for (ct in cities_to_retry_dengue) {
                         paste0("  - ", w, collapse = "\n")))
       }
 
+      # ── Flag degenerate (all-zero) point forecasts as a reason to keep
+      #    trying the next formula row, same as a real Arima() warning ──
+      if (is_degenerate_forecast(fit)) {
+        attempt_warnings[[target_id]] <<- c(attempt_warnings[[target_id]],
+          "Degenerate forecast: all point predictions are zero")
+        message(sprintf("[%s | %s] Degenerate forecast: all point predictions are zero", ct, target_id))
+      }
+
       fit
     })
     names(pred_target) <- target_ids
 
-    # Check if this attempt is clean (no actionable warnings, no hard errors)
+    # Check if this attempt is clean (no actionable warnings, no hard errors,
+    # no degenerate all-zero forecasts)
     actionable <- unlist(lapply(attempt_warnings, function(w) {
-      any(grepl("auto.arima|unreliable|failed", w, ignore.case = TRUE))
+      any(grepl("auto.arima|unreliable|failed|degenerate", w, ignore.case = TRUE))
     }))
     has_error <- any(vapply(pred_target, is.null, logical(1)))
 
@@ -663,6 +701,14 @@ preds_chikungunya_cities <- lapply(best_wis_df_chikungunya_cities$city, function
                       ct, target_id, length(w),
                       paste0("  - ", w, collapse = "\n")))
     }
+
+    # ── Flag degenerate (all-zero) point forecasts so this city is retried
+    #    with the next-best formula/order, same as a real Arima() warning ──
+    if (is_degenerate_forecast(fit)) {
+      city_warnings_chikungunya[[as.character(ct)]] <<- c(city_warnings_chikungunya[[as.character(ct)]],
+        setNames("Degenerate forecast: all point predictions are zero", target_id))
+      message(sprintf("[%s | %s] Degenerate forecast: all point predictions are zero", ct, target_id))
+    }
     write_csv(fit, file.path("sarimax/results/preds/", paste0("pred_chikungunya_", ct, "_", target_id, ".csv")))
     fit
   })
@@ -762,13 +808,22 @@ for (ct in cities_to_retry_chikungunya) {
                         paste0("  - ", w, collapse = "\n")))
       }
 
+      # ── Flag degenerate (all-zero) point forecasts as a reason to keep
+      #    trying the next formula row, same as a real Arima() warning ──
+      if (is_degenerate_forecast(fit)) {
+        attempt_warnings[[target_id]] <<- c(attempt_warnings[[target_id]],
+          "Degenerate forecast: all point predictions are zero")
+        message(sprintf("[%s | %s] Degenerate forecast: all point predictions are zero", ct, target_id))
+      }
+
       fit
     })
     names(pred_target) <- target_ids
 
-    # Check if this attempt is clean (no actionable warnings, no hard errors)
+    # Check if this attempt is clean (no actionable warnings, no hard errors,
+    # no degenerate all-zero forecasts)
     actionable <- unlist(lapply(attempt_warnings, function(w) {
-      any(grepl("auto.arima|unreliable|failed", w, ignore.case = TRUE))
+      any(grepl("auto.arima|unreliable|failed|degenerate", w, ignore.case = TRUE))
     }))
     has_error <- any(vapply(pred_target, is.null, logical(1)))
 
